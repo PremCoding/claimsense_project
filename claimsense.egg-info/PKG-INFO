@@ -1,0 +1,21 @@
+Metadata-Version: 2.4
+Name: claimsense
+Version: 1.0.0
+Summary: Agentic AI insurance claims triage copilot
+Requires-Python: >=3.11
+Requires-Dist: fastapi<1,>=0.115
+Requires-Dist: uvicorn[standard]<1,>=0.30
+Requires-Dist: pydantic<3,>=2.8
+Requires-Dist: pydantic-settings<3,>=2.4
+Requires-Dist: langgraph<1,>=0.2.50
+Requires-Dist: langchain-openai<1,>=0.2
+Requires-Dist: langchain-core<1,>=0.3
+Requires-Dist: langgraph-checkpoint-sqlite<4,>=2
+Requires-Dist: mcp[cli]<2,>=1.2
+Requires-Dist: rank-bm25<1,>=0.2.2
+Requires-Dist: python-dotenv<2,>=1
+Requires-Dist: httpx<1,>=0.27
+Provides-Extra: test
+Requires-Dist: pytest<9,>=8; extra == "test"
+Requires-Dist: pytest-asyncio<1,>=0.24; extra == "test"
+Requires-Dist: ruff<1,>=0.7; extra == "test"

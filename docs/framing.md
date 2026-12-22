@@ -1,0 +1,2 @@
+# Project framing
+**Problem:** claims handlers repeat policy/date/document/fraud/settlement checks. **Users:** claims handler, operations manager, SIU, evaluator. **Value:** faster, consistent, explainable triage while preserving handler accountability. **In scope:** synthetic MOTOR/HOME/TRAVEL single-claim triage, citations, payouts, fraud, missing docs, SIU, human approval, MCP outbox, SSE, evaluation and local containers. **Out of scope:** real payments, emails, uploads/OCR, customer self-service, production identity/cloud, autonomous decisions.

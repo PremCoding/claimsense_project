@@ -1,0 +1,11 @@
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.venv/
+node_modules/
+dist/
+.env
+*.sqlite*
+data/customers.json
+data/ground_truth.jsonl
+data/outbox/*.jsonl
