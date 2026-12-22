@@ -2,12 +2,18 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, AlertTriangle, ArrowUpRight, CheckCircle2, ChevronRight,
   Clock3, FileText, Filter, Search, ShieldCheck, ShieldAlert, Sparkles,
-  XCircle, RefreshCw, LoaderCircle
+  XCircle, RefreshCw, LoaderCircle, ClipboardCheck, BarChart3
 } from "lucide-react";
 import "./style.css";
 
 const API = (import.meta.env.VITE_API_URL || "http://localhost:8000").replace(/\/$/, "");
-type Claim = { claim_id: string; product: string; claim_type: string; claimed_amount: number; status: string; incident_date?: string };
+type Claim = {
+  claim_id: string; product: string; claim_type: string; claimed_amount: number;
+  status: string; incident_date?: string;
+  lifecycle?: { decision?: string; payout_amount?: number; primary_clause?: string;
+    reviewer?: string; note?: string; recorded_at?: string; updated_at?: string;
+    action?: string; history?: Array<Record<string, any>> };
+};
 type EventRow = { type: string; message: string; data?: any };
 
 const money = (n: number) => `₹${Number(n || 0).toLocaleString("en-IN")}`;
@@ -30,21 +36,47 @@ export default function App() {
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
   const [product, setProduct] = useState("ALL");
+  const [statusFilter, setStatusFilter] = useState<"open" | "closed" | "rejected">("open");
   const [reviewer, setReviewer] = useState("Demo Claims Handler");
   const [note, setNote] = useState("");
   const [override, setOverride] = useState("");
   const [approvalBusy, setApprovalBusy] = useState(false);
+  const [activeView, setActiveView] = useState<"workspace" | "evaluation">("workspace");
+  const [evaluationLoading, setEvaluationLoading] = useState(false);
+  const [evaluationError, setEvaluationError] = useState("");
+  const [liveEvaluation, setLiveEvaluation] = useState<any>(null);
+  const [runTelemetry, setRunTelemetry] = useState<any>(null);
+  const [budgetConfig, setBudgetConfig] = useState<any>({ max_cost_usd_per_claim: 0.02, input_cost_per_1m: 0.15, output_cost_per_1m: 0.60, model: "gpt-4o-mini" });
   const abortRef = useRef<AbortController | null>(null);
 
-  const filtered = useMemo(() => claims.filter(c =>
+  const counts = useMemo(() => ({
+    open: claims.filter(c => c.status === "open").length,
+    closed: claims.filter(c => c.status === "closed").length,
+    rejected: claims.filter(c => c.status === "rejected").length,
+  }), [claims]);
+  const filtered = useMemo(() => claims.filter(c => c.status === statusFilter &&
     (product === "ALL" || c.product === product) &&
     `${c.claim_id} ${c.product} ${c.claim_type}`.toLowerCase().includes(query.toLowerCase())
-  ), [claims, product, query]);
+  ), [claims, product, query, statusFilter]);
+
+  async function runLiveEvaluation() {
+    setEvaluationLoading(true); setEvaluationError(""); setLiveEvaluation(null);
+    try {
+      const response = await fetch(`${API}/evaluation/run`, { method: "POST" });
+      if (!response.ok) throw new Error(`Live evaluation returned HTTP ${response.status}: ${await response.text()}`);
+      setLiveEvaluation(await response.json());
+    } catch (e) { setEvaluationError(e instanceof Error ? e.message : "Live evaluation failed."); }
+    finally { setEvaluationLoading(false); }
+  }
+
+  function showEvaluation() {
+    setActiveView("evaluation");
+  }
 
   async function loadClaims() {
     setLoadingClaims(true); setError("");
     try {
-      const r = await fetch(`${API}/claims`);
+      const r = await fetch(`${API}/claims?status=all`);
       if (!r.ok) throw new Error(`Claims API returned HTTP ${r.status}: ${await r.text()}`);
       const data = await r.json();
       const rows: Claim[] = Array.isArray(data) ? data : Array.isArray(data?.result) ? data.result : [];
@@ -54,10 +86,18 @@ export default function App() {
     finally { setLoadingClaims(false); }
   }
 
-  useEffect(() => { void loadClaims(); return () => abortRef.current?.abort(); }, []);
+  useEffect(() => {
+    void loadClaims();
+    fetch(`${API}/metrics`).then(r => { if (!r.ok) throw new Error("Metrics unavailable"); return r.json(); })
+      .then(setBudgetConfig).catch(() => undefined);
+    return () => abortRef.current?.abort();
+  }, []);
 
   async function openClaim(c: Claim) {
+    // Stop any previous claim's stream and clear its execution telemetry.
     abortRef.current?.abort();
+    setBusy(false);
+    setRunTelemetry(null);
     setSelected(c); setDetail(null); setResult(null); setEvents([]); setThread(""); setError(""); setNote(""); setOverride("");
     setLoadingDetail(true);
     try {
@@ -94,7 +134,7 @@ export default function App() {
   async function runTriage() {
     if (!selected || busy) return;
     abortRef.current?.abort(); const controller = new AbortController(); abortRef.current = controller;
-    setBusy(true); setEvents([]); setResult(null); setThread(""); setError("");
+    setBusy(true); setEvents([]); setResult(null); setThread(""); setError(""); setRunTelemetry(null);
     try {
       const r = await fetch(`${API}/claims/${selected.claim_id}/triage`, { method: "POST", headers: { Accept: "text/event-stream" }, signal: controller.signal });
       if (!r.ok) throw new Error(`Triage API returned HTTP ${r.status}: ${await r.text()}`);
@@ -102,6 +142,7 @@ export default function App() {
         const message = data.node ? data.node.replaceAll("_", " ") : data.message || data.decision || data.status || name;
         setEvents(old => [...old, { type: name, message, data }]);
         if (name === "decision") setResult(data);
+        if (name === "done" && data.telemetry) setRunTelemetry(data.telemetry);
         if (name === "approval_required") setThread(data.thread_id || "");
         if (name === "error") setError(data.message || "Triage execution failed.");
       });
@@ -114,7 +155,10 @@ export default function App() {
 
   async function submitApproval(action: "approve" | "reject" | "edit") {
     if (!thread) return;
-    if (action === "edit" && (!note.trim() || override.trim() === "" || !Number.isFinite(Number(override)))) {
+    if ((action === "edit" || action === "reject") && !note.trim()) {
+      setError(action === "reject" ? "A rejection note is required." : "An edited payout requires an explanatory note."); return;
+    }
+    if (action === "edit" && (override.trim() === "" || !Number.isFinite(Number(override)))) {
       setError("An edited payout requires a valid amount and an explanatory note."); return;
     }
     setApprovalBusy(true); setError("");
@@ -126,6 +170,7 @@ export default function App() {
       setResult((old: any) => ({ ...(old || {}), approval_result: data }));
       setEvents(old => [...old, { type: "approval", message: action === "approve" ? "Recommendation approved and action recorded" : action === "edit" ? "Edited recommendation approved and action recorded" : "Recommendation rejected; no write performed" }]);
       setThread("");
+      await loadClaims();
     } catch (e) { setError(e instanceof Error ? e.message : "Approval failed."); }
     finally { setApprovalBusy(false); }
   }
@@ -135,16 +180,27 @@ export default function App() {
   return <div className="app-shell">
     <aside className="sidebar">
       <div className="brand"><div className="brand-mark"><ShieldCheck size={23}/></div><div><strong>ClaimSense</strong><span>ASTER GENERAL INSURANCE</span></div></div>
-      <div className="nav-item active"><Activity size={17}/> Claims workspace</div>
+      <button className={`nav-item ${activeView === "workspace" ? "active" : ""}`} onClick={() => setActiveView("workspace")}><Activity size={17}/> Interactive agent</button>
+      <button className={`nav-item ${activeView === "evaluation" ? "active" : ""}`} onClick={showEvaluation}><ClipboardCheck size={17}/> Evaluation results</button>
       <div className="service-state"><i/> Agent services online</div>
       <div className="sidebar-bottom"><span>AGI · CLAIMS OPERATIONS</span><small>Agentic triage environment</small></div>
     </aside>
 
     <main className="main-content">
-      <header className="page-header"><div><div className="eyebrow">CLAIMS OPERATIONS <span>/</span> WORKSPACE</div><h1>Claims triage</h1><p>Review open claims and inspect explainable agent recommendations.</p></div><div className="handler"><div className="handler-avatar">CH</div><div><b>Claims Handler</b><small>Demo access</small></div></div></header>
+      <header className="page-header"><div><div className="eyebrow">CLAIMS OPERATIONS <span>/</span> {activeView === "workspace" ? "INTERACTIVE AGENT" : "QUALITY ASSURANCE"}</div><h1>{activeView === "workspace" ? "Interactive agent run" : "Evaluation results"}</h1><p>{activeView === "workspace" ? "Select a claim, run the LangGraph agent, review its evidence and approve consequential actions." : "Run the agent against the labelled golden set and inspect each claim result."}</p></div><div className="handler"><div className="handler-avatar">CH</div><div><b>Claims Handler</b><small>Demo access</small></div></div></header>
 
+      {activeView === "evaluation" ? <section className="surface evaluation-panel">
+        <div className="panel-heading"><div><div className="section-kicker">QUALITY ASSURANCE / LIVE AGENT</div><h2>Golden-set evaluation</h2><p>Execute each labelled claim with the live agent and review pass/fail results. No MCP writes are performed.</p></div><button className="primary-button" onClick={runLiveEvaluation} disabled={evaluationLoading}><Sparkles size={15}/>{evaluationLoading ? "Running evaluation…" : "Run live agent evaluation"}</button></div>
+        {evaluationLoading ? <div className="detail-loading"><LoaderCircle className="spin"/> Running live agent evaluation…</div> : evaluationError ? <div className="error-banner"><AlertTriangle size={17}/>{evaluationError}<button onClick={() => setEvaluationError("")}>Dismiss</button></div> : !liveEvaluation ? <div className="evaluation-empty"><div className="empty-icon"><ClipboardCheck size={24}/></div><h3>No live evaluation run yet</h3><p>Start the evaluation to execute the golden-set claims and view individual results, token usage, cost and latency.</p><button className="button-primary" onClick={runLiveEvaluation}><Sparkles size={15}/> Run live agent evaluation</button></div> : <>
+          <div className="evaluation-section"><div className="evaluation-section-title"><Sparkles size={17}/><h3>Live LangGraph agent results</h3></div><div className="evaluation-summary-grid"><div className="evaluation-score-card"><span>Exact-match accuracy</span><strong>{Number(liveEvaluation.live_agent_score?.exact_match?.accuracy ?? 0).toFixed(2)}%</strong><small>{liveEvaluation.live_agent_score?.exact_match?.correct ?? 0} / {liveEvaluation.live_agent_score?.exact_match?.total ?? 0} exact matches</small></div><div className="evaluation-score-card"><span>Claims passed</span><strong className="eval-pass">{liveEvaluation.summary?.passed ?? 0}</strong><small>All scored fields matched</small></div><div className="evaluation-score-card"><span>Claims failed</span><strong className="eval-fail">{liveEvaluation.summary?.failed ?? liveEvaluation.errors?.length ?? 0}</strong><small>Mismatch or execution error</small></div></div>
+          <div className="evaluation-summary-grid"><div className="evaluation-score-card"><span>Total API cost</span><strong>${Number(liveEvaluation.metrics?.cost_usd?.total ?? 0).toFixed(5)}</strong><small>Across {liveEvaluation.summary?.total ?? 0} claims</small></div><div className="evaluation-score-card"><span>Average cost / claim</span><strong>${Number(liveEvaluation.metrics?.cost_usd?.average_per_claim ?? 0).toFixed(6)}</strong><small>Limit ${Number(liveEvaluation.metrics?.cost_usd?.budget_limit_per_claim_usd ?? 0.02).toFixed(4)} per claim</small></div><div className="evaluation-score-card"><span>Claims over budget</span><strong className={Number(liveEvaluation.metrics?.cost_usd?.claims_over_budget ?? 0) ? "eval-fail" : "eval-pass"}>{liveEvaluation.metrics?.cost_usd?.claims_over_budget ?? 0}</strong><small>Maximum observed ${Number(liveEvaluation.metrics?.cost_usd?.max_per_claim ?? 0).toFixed(6)}</small></div></div>
+          <div className="evaluation-table-wrap"><table className="evaluation-table"><thead><tr><th>Claim ID</th><th>Status</th><th>Expected</th><th>Agent result</th><th>Failed fields / error</th><th>Latency</th><th>Tokens</th><th>API cost (USD)</th><th>Budget</th></tr></thead><tbody>{(liveEvaluation.per_claim_results ?? []).map((item: any)=><tr key={item.claim_id}><td style={{whiteSpace:"nowrap",fontWeight:650}}>{item.claim_id}</td><td><span className={item.status === "PASS" ? "eval-pass" : "eval-fail"}>{item.status}</span></td><td>{item.expected?.decision ?? "—"}<br/><small>₹{item.expected?.payout_amount ?? 0}</small></td><td>{item.actual?.decision ?? "ERROR"}<br/><small>₹{item.actual?.payout_amount ?? 0}</small></td><td style={{textTransform:"none",minWidth:170}}>{item.error ? item.error : item.failed_fields?.length ? item.failed_fields.join(", ") : "All fields matched"}</td><td>{Number(item.latency_ms ?? 0).toFixed(0)} ms</td><td>{item.total_tokens ?? 0}</td><td>${Number(item.cost_usd ?? 0).toFixed(6)}</td><td>{item.budget_exceeded ? "EXCEEDED" : "WITHIN"}</td></tr>)}</tbody></table></div>{liveEvaluation.errors?.length > 0 && <div className="error-banner">{liveEvaluation.errors.length} claim(s) had agent execution errors. Individual details are shown above.</div>}</div>
+        </>}
+      </section> : <>
       <section className="metric-grid">
-        <div className="metric-card"><div className="metric-label">Open claims <span className="metric-icon blue"><FileText size={16}/></span></div><strong>{loadingClaims ? "—" : claims.length}</strong><small>Awaiting triage</small></div>
+        <div className="metric-card"><div className="metric-label">Open claims <span className="metric-icon blue"><FileText size={16}/></span></div><strong>{loadingClaims ? "—" : counts.open}</strong><small>Awaiting triage</small></div>
+        <div className="metric-card"><div className="metric-label">Closed claims <span className="metric-icon green"><CheckCircle2 size={16}/></span></div><strong>{loadingClaims ? "—" : counts.closed}</strong><small>Approved and recorded</small></div>
+        <div className="metric-card"><div className="metric-label">Rejected claims <span className="metric-icon violet"><XCircle size={16}/></span></div><strong>{loadingClaims ? "—" : counts.rejected}</strong><small>Handler rejected</small></div>
         <div className="metric-card"><div className="metric-label">AI workflow <span className="metric-icon violet"><Sparkles size={16}/></span></div><strong>LangGraph</strong><small>Stateful orchestration</small></div>
         <div className="metric-card"><div className="metric-label">Decision control <span className="metric-icon green"><ShieldCheck size={16}/></span></div><strong>Human-led</strong><small>Approval for coverage decisions</small></div>
       </section>
@@ -153,9 +209,14 @@ export default function App() {
 
       <div className="workspace-grid">
         <section className="surface queue-panel">
-          <div className="panel-heading"><div><div className="section-kicker">WORK QUEUE</div><h2>Open claims</h2><p>Select a claim to review its details.</p></div><button className="icon-button" onClick={loadClaims} title="Refresh claims" disabled={loadingClaims}><RefreshCw size={17}/></button></div>
+          <div className="panel-heading"><div><div className="section-kicker">CLAIMS REGISTER</div><h2>{statusFilter[0].toUpperCase()+statusFilter.slice(1)} claims</h2><p>Approval history is saved and retained after refresh.</p></div><button className="icon-button" onClick={loadClaims} title="Refresh claims" disabled={loadingClaims}><RefreshCw size={17}/></button></div>
+          <div className="status-tabs">
+            <button className={statusFilter === "open" ? "active" : ""} onClick={() => setStatusFilter("open")}>Open <b>{counts.open}</b></button>
+            <button className={statusFilter === "closed" ? "active" : ""} onClick={() => setStatusFilter("closed")}>Closed <b>{counts.closed}</b></button>
+            <button className={statusFilter === "rejected" ? "active" : ""} onClick={() => setStatusFilter("rejected")}>Rejected <b>{counts.rejected}</b></button>
+          </div>
           <div className="queue-tools"><div className="search-box"><Search size={16}/><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search claim ID or type"/></div><div className="filter-box"><Filter size={15}/><select value={product} onChange={e => setProduct(e.target.value)}><option value="ALL">All products</option><option value="MOTOR">Motor</option><option value="HOME">Home</option><option value="TRAVEL">Travel</option></select></div></div>
-          <div className="queue-count">Showing <b>{filtered.length}</b> of {claims.length} open claims</div>
+          <div className="queue-count">Showing <b>{filtered.length}</b> of {counts[statusFilter]} {statusFilter} claims</div>
           <div className="claim-list" role="list">
             {loadingClaims && <div className="list-state"><LoaderCircle className="spin"/> Loading claims…</div>}
             {!loadingClaims && filtered.length === 0 && <div className="list-state"><Search size={22}/><b>No matching claims</b><span>Try another search or product filter.</span></div>}
@@ -167,16 +228,42 @@ export default function App() {
 
         <section className="surface assessment-panel">
           <div className="panel-heading assessment-heading"><div><div className="section-kicker">AI-ASSISTED REVIEW</div><h2>Agent assessment</h2><p>{selected ? selected.claim_id : "Choose a claim from the queue"}</p></div>
-            {selected && <div className="run-actions">{busy ? <button className="button-quiet" onClick={stopTriage}>Stop run</button> : <button className="button-primary" onClick={runTriage}><Sparkles size={15}/> {result ? "Run again" : "Start triage"}</button>}</div>}
+            {selected && <div className="run-actions">{selected.status !== "open" ? <span className={`claim-status ${selected.status}`}>{selected.status.toUpperCase()}</span> : busy ? <button className="button-quiet" onClick={stopTriage}>Stop run</button> : <button className="button-primary" onClick={runTriage}><Sparkles size={15}/> {result ? "Run agent again" : "Run agent"}</button>}</div>}
           </div>
           {!selected ? <div className="empty-assessment"><div className="empty-icon"><FileText size={25}/></div><h3>No claim selected</h3><p>Select a claim from the queue to inspect evidence and start the LangGraph workflow.</p></div> : <>
             {loadingDetail ? <div className="detail-loading"><LoaderCircle className="spin"/> Loading claim details…</div> : detail && <>
               <div className="claim-overview"><div><span className="overview-label">PRODUCT</span><b>{selected.product}</b></div><div><span className="overview-label">CLAIM TYPE</span><b>{selected.claim_type.replaceAll("_", " ")}</b></div><div><span className="overview-label">CLAIMED AMOUNT</span><b>{money(selected.claimed_amount)}</b></div><div><span className="overview-label">INCIDENT DATE</span><b>{selected.incident_date || detail.incident_date || "Not supplied"}</b></div></div>
+              <section className={`cost-budget-card ${runTelemetry?.budget_exceeded ? "over-budget" : ""}`} aria-label="Per-claim AI cost budget">
+                <div className="cost-budget-heading"><div className="cost-budget-icon"><BarChart3 size={17}/></div><div><span className="section-kicker">AI USAGE CONTROL</span><h3>Run triage cost budget</h3><p>Per-claim LLM spend limit and live execution usage</p></div><span className={`budget-state ${runTelemetry ? (runTelemetry.budget_exceeded ? "exceeded" : "within") : "configured"}`}>{runTelemetry?.budget_status || "CONFIGURED"}</span></div>
+                <div className="cost-budget-grid">
+                  <div><span>Maximum per claim</span><strong>${Number(runTelemetry?.max_cost_usd_per_claim ?? budgetConfig.max_cost_usd_per_claim ?? 0.02).toFixed(4)}</strong><small>Hard execution limit</small></div>
+                  <div><span>Current run cost</span><strong>${Number(runTelemetry?.cost_usd ?? 0).toFixed(6)}</strong><small>{runTelemetry ? "Provider token usage" : "Shown after triage completes"}</small></div>
+                  <div><span>Budget remaining</span><strong>${Math.max(0, Number(runTelemetry?.max_cost_usd_per_claim ?? budgetConfig.max_cost_usd_per_claim ?? 0.02) - Number(runTelemetry?.cost_usd ?? 0)).toFixed(6)}</strong><small>{runTelemetry ? "Remaining for this claim" : "Full budget available"}</small></div>
+                  <div><span>Token usage</span><strong>{Number(runTelemetry?.total_tokens ?? 0).toLocaleString()}</strong><small>{Number(runTelemetry?.prompt_tokens ?? 0).toLocaleString()} input · {Number(runTelemetry?.completion_tokens ?? 0).toLocaleString()} output</small></div>
+                </div>
+                <div className="budget-meter"><i style={{width: `${Math.min(100, (Number(runTelemetry?.cost_usd ?? 0) / Math.max(Number(runTelemetry?.max_cost_usd_per_claim ?? budgetConfig.max_cost_usd_per_claim ?? 0.02), 0.0000001)) * 100)}%`}} /></div>
+                <div className="budget-foot"><span>Model: <b>{budgetConfig.model || "gpt-4o-mini"}</b></span><span>Input: <b>${Number(budgetConfig.input_cost_per_1m ?? 0.15).toFixed(3)} / 1M</b></span><span>Output: <b>${Number(budgetConfig.output_cost_per_1m ?? 0.60).toFixed(3)} / 1M</b></span></div>
+                {runTelemetry?.budget_exceeded && <div className="budget-warning"><AlertTriangle size={15}/> Budget exceeded. Downstream MCP writes are blocked for this run.</div>}
+              </section>
               <div className="evidence-card"><div className="card-title"><FileText size={16}/> Claimant statement <span className="safe-tag">PII redacted</span></div><p>{detail.claimant_statement || "No claimant statement supplied."}</p></div>
               <div className="evidence-card compact-evidence"><div className="card-title">Documents received</div><div className="document-tags">{(detail.documents_received || []).length ? detail.documents_received.map((d: string) => <span key={d}><CheckCircle2 size={12}/>{d.replaceAll("_", " ")}</span>) : <span>No documents listed</span>}</div></div>
+              {selected.status !== "open" && <div className={`lifecycle-detail-card ${selected.status}`}>
+                <div className="lifecycle-detail-heading"><div><span className="section-kicker">CLAIM LIFECYCLE RECORD</span><h3>{selected.status === "closed" ? "Approved and closed" : "Recommendation rejected"}</h3></div><span className={`claim-status ${selected.status}`}>{selected.status.toUpperCase()}</span></div>
+                <div className="lifecycle-detail-grid">
+                  <div><span>Agent decision</span><b>{selected.lifecycle?.decision || "Not recorded"}</b></div>
+                  <div><span>{selected.status === "rejected" ? "Proposed payout (not issued)" : "Approved payout"}</span><b>{money(selected.lifecycle?.payout_amount ?? 0)}</b></div>
+                  <div><span>Policy clause</span><b>{selected.lifecycle?.primary_clause || "Not recorded"}</b></div>
+                  <div><span>Reviewed by</span><b>{selected.lifecycle?.reviewer || "Not recorded"}</b></div>
+                  <div><span>Recorded at</span><b>{selected.lifecycle?.recorded_at ? new Date(selected.lifecycle.recorded_at).toLocaleString() : selected.lifecycle?.updated_at ? new Date(selected.lifecycle.updated_at).toLocaleString() : "Not recorded"}</b></div>
+                  <div><span>Review action</span><b>{selected.lifecycle?.action || selected.status}</b></div>
+                </div>
+                <div className="lifecycle-note"><span>Handler notes</span><p>{selected.lifecycle?.note?.trim() || "No review note was provided."}</p></div>
+                {selected.lifecycle?.history?.length > 0 && <div className="lifecycle-history"><b>Status history</b>{selected.lifecycle.history.map((h: any, i: number) => <div key={i}><span>{h.status}</span><span>{h.decision || ""}</span><time>{h.updated_at ? new Date(h.updated_at).toLocaleString() : ""}</time></div>)}</div>}
+              </div>}
             </>}
 
             <div className="execution-section"><div className="execution-title"><div><Activity size={17}/><b>Live agent execution</b></div><span className={busy ? "running-label" : "idle-label"}>{busy ? <><i/> RUNNING</> : events.length ? "RUN COMPLETE" : "READY"}</span></div>
+              {runTelemetry && <div className="run-telemetry"><div><span>Token usage</span><b>{Number(runTelemetry.total_tokens || 0).toLocaleString()}</b><small>{Number(runTelemetry.prompt_tokens || 0).toLocaleString()} input · {Number(runTelemetry.completion_tokens || 0).toLocaleString()} output</small></div><div><span>Estimated API cost</span><b>${Number(runTelemetry.cost_usd || 0).toFixed(6)}</b><small>Limit ${Number(runTelemetry.max_cost_usd_per_claim ?? 0.02).toFixed(4)} · {runTelemetry.budget_status || "WITHIN_BUDGET"}</small></div><div><span>Latency</span><b>{Number(runTelemetry.latency_ms || 0).toLocaleString()} ms</b><small>End-to-end agent run</small></div><div><span>Retrieval model</span><b>{runTelemetry.retrieval_model || "Not reported"}</b><small>Policy clause retrieval</small></div></div>}
               {!events.length ? <div className="execution-empty"><Clock3 size={17}/> Execution events will appear here when triage starts.</div> : <div className="event-list">{events.map((ev, i) => <div className={`execution-event ${ev.type}`} key={i}><span className="event-marker">{ev.type === "decision" ? <CheckCircle2 size={13}/> : ev.type === "error" ? <AlertTriangle size={13}/> : <span/>}</span><div><b>{ev.type.replaceAll("_", " ")}</b><span>{ev.message}</span></div></div>)}</div>}
             </div>
 
@@ -186,7 +273,7 @@ export default function App() {
               {result.decision === "REFER_SIU" && <div className="route-notice"><ShieldAlert size={17}/><div><b>SIU referral path</b><span>This claim is routed to the Special Investigations Unit. No payout is issued.</span></div></div>}
               {result.decision === "NEEDS_INFO" && <div className="route-notice info"><FileText size={17}/><div><b>Document request path</b><span>The missing-document request is recorded. No payout is issued.</span></div></div>}
               {result.approval_result && <div className="approval-complete"><CheckCircle2 size={16}/> Approval response received. {result.approval_result.execution_status || result.approval_result.status || "Action processed"}.</div>}
-              {thread && (result.decision === "COVERED" || result.decision === "NOT_COVERED") && <div className="approval-card"><div className="approval-title"><ShieldCheck size={18}/><div><b>Handler approval required</b><span>Review the exact action before writing to the claims outbox.</span></div></div><label>Reviewer</label><input className="approval-input" value={reviewer} onChange={e => setReviewer(e.target.value)} /><label>Review note</label><textarea className="approval-input" value={note} onChange={e => setNote(e.target.value)} placeholder="Add a note (required when editing or rejecting)" rows={2}/>
+              {thread && (result.decision === "COVERED" || result.decision === "NOT_COVERED") && <div className="approval-card"><div className="approval-title"><ShieldCheck size={18}/><div><b>Handler approval required</b><span>Review the exact action before writing to the claims outbox.</span></div></div><label>Reviewer</label><input className="approval-input" value={reviewer} onChange={e => setReviewer(e.target.value)} /><label>Review note</label><textarea className="approval-input" value={note} onChange={e => setNote(e.target.value)} placeholder="Add a review note (required when editing or rejecting)" rows={2}/>
                 {result.decision === "COVERED" && <><label>Optional payout override (INR)</label><input className="approval-input" type="number" min="0" value={override} onChange={e => setOverride(e.target.value)} placeholder={`Default: ${result.payout_amount}`}/></>}
                 <div className="approval-actions"><button className="button-danger" disabled={approvalBusy} onClick={() => submitApproval("reject")}>Reject</button>{result.decision === "COVERED" && <button className="button-secondary" disabled={approvalBusy} onClick={() => submitApproval("edit")}>Approve edited amount</button>}<button className="button-primary" disabled={approvalBusy || !reviewer.trim()} onClick={() => submitApproval("approve")}>{approvalBusy ? "Submitting…" : "Approve recommendation"}</button></div>
               </div>}
@@ -194,6 +281,7 @@ export default function App() {
           </>}
         </section>
       </div>
+      </>}
       <footer><ShieldCheck size={15}/> Synthetic-data capstone <i/> No real payments or customer communications <span>ClaimSense · Claims Operations</span></footer>
     </main>
   </div>;

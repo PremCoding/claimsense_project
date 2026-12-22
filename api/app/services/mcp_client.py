@@ -80,6 +80,7 @@ def execute_action(state):
         "primary_clause": state["primary_clause"],
         "payout_amount": state.get("payout_amount", 0),
         "approved_by": reviewer,
+        "note": approval.get("note", ""),
         "idempotency_key": f"{claim_id}:record_decision",
     }, True)
     if decision == "COVERED":

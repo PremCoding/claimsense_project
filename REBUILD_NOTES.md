@@ -31,3 +31,11 @@ curl.exe http://localhost:8000/claims
 ```
 
 Set `OPENAI_API_KEY` in `.env` before running LLM-based claim triage. The claims queue and deterministic endpoints can be checked independently of the LLM key.
+
+## v18 – Enterprise UI and visible triage cost budget
+
+- Modernized the web UI typography to Inter/Manrope with a larger, more consistent enterprise-scale type system, refined navigation, spacing, controls, surfaces, and responsive layouts.
+- Added a per-claim AI usage budget panel directly in the selected claim's triage workspace, next to the Start Triage workflow.
+- The panel reads model name, per-million input/output token rates, and `MAX_COST_USD_PER_CLAIM` from `/metrics`.
+- After a triage run, the panel displays provider-reported token usage, calculated USD cost, remaining budget, budget status, and a usage meter. If the budget is exceeded, it displays a warning that downstream MCP writes are blocked.
+- Backend budget enforcement and token accounting are unchanged from v17.

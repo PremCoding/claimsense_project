@@ -1,0 +1,22 @@
+services:
+  claims-mcp:
+    build: .
+    command: uvicorn mcp_server.server:app --host 0.0.0.0 --port 8001
+    env_file: .env
+    volumes: ["./data:/app/data"]
+    ports: ["8001:8001"]
+    healthcheck: {test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"], interval: 20s, timeout: 5s, retries: 3}
+  api:
+    build: .
+    command: uvicorn api.app.main:app --host 0.0.0.0 --port 8000
+    env_file: .env
+    environment: {DATA_DIR: /app/data, CHECKPOINT_DB: /app/checkpoints/checkpoints.sqlite, MCP_URL: http://claims-mcp:8001/mcp}
+    volumes: ["./data/claims.json:/app/data/claims.json:ro", "./data/policies.json:/app/data/policies.json:ro", "./data/claim_history.json:/app/data/claim_history.json:ro", "./data/ground_truth.jsonl:/app/data/ground_truth.jsonl:ro", "./data/policy_wordings:/app/data/policy_wordings:ro", "./data/outbox:/app/data/outbox", "checkpoints:/app/checkpoints"]
+    ports: ["8000:8000"]
+    depends_on: {claims-mcp: {condition: service_healthy}}
+  web:
+    build: ./web
+    environment: {VITE_API_URL: http://localhost:8000}
+    ports: ["5173:5173"]
+    depends_on: [api]
+volumes: {checkpoints: {}}

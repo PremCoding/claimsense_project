@@ -33,6 +33,54 @@ def payout(claim,policy):
         return max(round(gross-deductible),0),breakdown
     return max(round(gross-deductible),0),{**breakdown,"deductible":deductible}
 
+
+def infer_exclusion_from_claim(claim, policy):
+    """Return an exclusion only when structured claim evidence clearly matches wording.
+
+    This deterministic backstop avoids depending on an LLM to recognize explicit
+    exclusion facts. It deliberately requires strong, policy-specific evidence.
+    """
+    import re
+    text = str(claim.get("claimant_statement", "")).lower()
+    product = claim.get("product")
+    kind = claim.get("claim_type")
+
+    if product == "HOME":
+        if kind in ("burglary", "burst_pipe"):
+            long_absence = (
+                re.search(r"\b(?:more than|over|around|about|approximately)?\s*(\d{2,3})\s*days?\b", text)
+                and re.search(r"\b(?:away|abroad|unoccupied|locked up|locked|vacant)\b", text)
+            )
+            months_absence = re.search(r"\b(?:three|3|four|4) months?\b", text) and re.search(r"\b(?:away|abroad|unoccupied|locked|vacant)\b", text)
+            m = re.search(r"\b(\d{2,3})\s*days?\b", text)
+            if (m and int(m.group(1)) > 60 and re.search(r"\b(?:away|abroad|unoccupied|locked up|locked|vacant)\b", text)) or months_absence:
+                return "HOME-4.2"
+        if re.search(r"\b(?:gradual|continued|over time|long[- ]term)\b.{0,50}\b(?:leak|leakage|seepage)\b|\b(?:leak|leakage|seepage)\b.{0,50}\b(?:gradual|continued|over time)\b", text):
+            return "HOME-4.1"
+        if re.search(r"\b(?:wear and tear|rust|mould|mold|gradual deterioration)\b", text):
+            return "HOME-4.3"
+
+    if product == "MOTOR":
+        if re.search(r"\b(?:delivery|food deliveries|ride[- ]?hailing|uber|ola|hire or reward|commercial use)\b", text):
+            return "MOTOR-4.3"
+        if re.search(r"\b(?:no|without|invalid|expired|did not have)\b.{0,35}\b(?:driving )?licen[cs]e\b", text):
+            return "MOTOR-4.2"
+        if re.search(r"\b(?:alcohol|drunk|intoxicated|under the influence|drugs)\b", text):
+            return "MOTOR-4.1"
+        if re.search(r"\b(?:mechanical breakdown|electrical breakdown|wear and tear|gradual deterioration)\b", text):
+            return "MOTOR-4.4"
+
+    if product == "TRAVEL":
+        if re.search(r"\b(?:scuba diving|paragliding|skydiving|bungee jumping)\b", text):
+            return "TRAVEL-4.2"
+        if re.search(r"\b(?:pre[- ]existing|long[- ]standing|previously diagnosed|diagnosed before|treatment since|history of)\b", text):
+            return "TRAVEL-4.1"
+        years = [int(x) for x in re.findall(r"\b(?:19|20)\d{2}\b", text)]
+        if years and min(years) < int(str(policy.get("inception_date", "9999"))[:4]) and kind in ("trip_cancellation", "medical_abroad"):
+            return "TRAVEL-4.1"
+    return None
+
+
 def apply_rules(claim,policy,history,exclusion_clause=None):
     fraud=fraud_indicators(claim,policy,history)
     if len(fraud)>=2:return "REFER_SIU","GEN-3.1",[],0,{},fraud

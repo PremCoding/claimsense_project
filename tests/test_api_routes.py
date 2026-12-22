@@ -29,8 +29,14 @@ def test_api_route_methods_are_explicit_and_correct():
         "/claims/{claim_id}/triage/run": "POST",
         "/claims/{claim_id}/triage": "POST",
         "/approvals/{thread_id}": "POST",
+        "/evaluation/results": "GET",
+        "/evaluation/run": "POST",
     }
 
 
 def test_triage_is_post_not_get():
     assert _decorated_routes()["/claims/{claim_id}/triage"] == "POST"
+
+
+def test_evaluation_results_route_is_get():
+    assert _decorated_routes()["/evaluation/results"] == "GET"

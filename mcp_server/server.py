@@ -1,5 +1,6 @@
 """Claims MCP server. Run: uvicorn mcp_server.server:app --host 0.0.0.0 --port 8001"""
 import json, os
+from datetime import datetime, timezone
 from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -21,12 +22,41 @@ transport_security = TransportSecuritySettings(
 mcp=FastMCP("claimsense", stateless_http=True, transport_security=transport_security)
 DATA=Path(os.getenv("DATA_DIR",str(settings.data_dir)))
 def load(name):return json.loads((DATA/name).read_text())
+def lifecycle_path(): return DATA/"claim_lifecycle.json"
+def lifecycle():
+    p=lifecycle_path()
+    return json.loads(p.read_text()) if p.exists() else {}
+def set_lifecycle(claim_id:str, status:str, **details):
+    state = lifecycle()
+    previous = state.get(claim_id, {})
+    entry = {**previous, **details, "status": status,
+             "updated_at": datetime.now(timezone.utc).isoformat()}
+    history = list(previous.get("history", []))
+    history.append({"status": status, **details, "updated_at": entry["updated_at"]})
+    entry["history"] = history
+    state[claim_id] = entry
+    p = lifecycle_path(); p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp"); tmp.write_text(json.dumps(state, indent=2)); tmp.replace(p)
+    return entry
+
+def claim_with_status(c):
+    c = dict(c)
+    metadata = lifecycle().get(c["claim_id"], {})
+    c["status"] = metadata.get("status", c.get("status", "open"))
+    c["lifecycle"] = metadata
+    return c
 @mcp.tool()
 def list_open_claims()->list[dict]:
-    return [{k:c.get(k) for k in ("claim_id","product","claim_type","claimed_amount","status","incident_date")} for c in load("claims.json") if c.get("status")=="open"]
+    return [{k:c.get(k) for k in ("claim_id","product","claim_type","claimed_amount","status","incident_date")} for c in (claim_with_status(x) for x in load("claims.json")) if c.get("status")=="open"]
+@mcp.tool()
+def list_claims(status:str="all")->list[dict]:
+    rows=[claim_with_status(x) for x in load("claims.json")]
+    if status!="all": rows=[c for c in rows if c.get("status")==status]
+    return [{**{k:c.get(k) for k in ("claim_id","product","claim_type","claimed_amount","status","incident_date")}, "lifecycle":c.get("lifecycle",{})} for c in rows]
 @mcp.tool()
 def get_claim(claim_id:str)->dict:
-    return next((c for c in load("claims.json") if c["claim_id"]==claim_id),{"error":"not_found"})
+    c=next((c for c in load("claims.json") if c["claim_id"]==claim_id),None)
+    return claim_with_status(c) if c else {"error":"not_found"}
 @mcp.tool()
 def get_policy(policy_number:str)->dict:
     return next((p for p in load("policies.json") if p["policy_number"]==policy_number),{"error":"not_found"})
@@ -47,8 +77,26 @@ def request_documents(claim_id:str,documents:list[str],idempotency_key:str)->dic
 def refer_to_siu(claim_id:str,indicators:list[str],idempotency_key:str)->dict:
     return append("refer_to_siu",{"claim_id":claim_id,"indicators":indicators,"idempotency_key":idempotency_key})
 @mcp.tool()
-def record_decision(claim_id:str,decision:str,primary_clause:str,payout_amount:int,approved_by:str,idempotency_key:str)->dict:
-    return append("record_decision",{"claim_id":claim_id,"decision":decision,"primary_clause":primary_clause,"payout_amount":payout_amount,"approved_by":approved_by,"idempotency_key":idempotency_key})
+def record_decision(claim_id:str, decision:str, primary_clause:str, payout_amount:int, approved_by:str, idempotency_key:str, note:str="")->dict:
+    payload = {"claim_id":claim_id,"decision":decision,"primary_clause":primary_clause,
+               "payout_amount":payout_amount,"approved_by":approved_by,"note":note,
+               "idempotency_key":idempotency_key,"recorded_at":datetime.now(timezone.utc).isoformat()}
+    result = append("record_decision", payload)
+    set_lifecycle(claim_id, "closed", decision=decision, primary_clause=primary_clause,
+                  payout_amount=payout_amount, reviewer=approved_by, note=note,
+                  recorded_at=payload["recorded_at"], action="approved")
+    return result
+@mcp.tool()
+def record_rejection(claim_id:str, decision:str, reviewer:str, note:str, idempotency_key:str,
+                     payout_amount:int=0, primary_clause:str="")->dict:
+    payload = {"claim_id":claim_id,"decision":decision,"reviewer":reviewer,"note":note,
+               "payout_amount":payout_amount,"primary_clause":primary_clause,
+               "idempotency_key":idempotency_key,"recorded_at":datetime.now(timezone.utc).isoformat()}
+    result = append("record_rejection", payload)
+    set_lifecycle(claim_id, "rejected", decision=decision, payout_amount=payout_amount,
+                  primary_clause=primary_clause, reviewer=reviewer, note=note,
+                  recorded_at=payload["recorded_at"], action="rejected")
+    return result
 @mcp.tool()
 def issue_payout(claim_id:str,amount:int,approved_by:str,idempotency_key:str)->dict:
     return append("issue_payout",{"claim_id":claim_id,"amount":amount,"approved_by":approved_by,"idempotency_key":idempotency_key})
@@ -98,7 +146,7 @@ class Auth:
         except (ValueError, AttributeError, TypeError):
             tool = None
 
-        write_tools = {"request_documents", "refer_to_siu", "record_decision", "issue_payout"}
+        write_tools = {"request_documents", "refer_to_siu", "record_decision", "record_rejection", "issue_payout"}
         if tool in write_tools and token != settings.mcp_write_token:
             response = JSONResponse(
                 {"error": "forbidden", "required_scope": "write token"},

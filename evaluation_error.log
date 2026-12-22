@@ -1,0 +1,23 @@
+﻿api-1  | /usr/local/lib/python3.11/site-packages/langgraph/cache/base/__init__.py:8: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.
+api-1  |   from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+api-1  | Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+api-1  | 
+Loading weights:   0%|          | 0/199 [00:00<?, ?it/s]
+Loading weights:  92%|ΓûêΓûêΓûêΓûêΓûêΓûêΓûêΓûêΓûêΓûÅ| 183/199 [00:00<00:00, 1829.64it/s]
+Loading weights: 100%|ΓûêΓûêΓûêΓûêΓûêΓûêΓûêΓûêΓûêΓûê| 199/199 [00:00<00:00, 1959.66it/s]
+api-1  | INFO:     Started server process [1]
+api-1  | INFO:     Waiting for application startup.
+api-1  | INFO:     Application startup complete.
+api-1  | INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
+api-1  | INFO:     172.18.0.1:44314 - "GET /claims?status=all HTTP/1.1" 200 OK
+api-1  | INFO:     172.18.0.1:44314 - "GET /claims?status=all HTTP/1.1" 200 OK
+api-1  | INFO:     172.18.0.1:44316 - "GET /evaluation/results HTTP/1.1" 200 OK
+api-1  | INFO:     172.18.0.1:50290 - "GET /evaluation/results HTTP/1.1" 200 OK
+api-1  | INFO:     172.18.0.1:50290 - "POST /evaluation/run HTTP/1.1" 200 OK
+api-1  | INFO:     172.18.0.1:45242 - "POST /evaluation/run HTTP/1.1" 200 OK
+api-1  | INFO:     172.18.0.1:51044 - "GET /health HTTP/1.1" 200 OK
+api-1  | INFO:     172.18.0.1:41210 - "GET /claims/CLM-20260001 HTTP/1.1" 200 OK
+api-1  | INFO:     172.18.0.1:41210 - "POST /claims/CLM-20260001/triage HTTP/1.1" 200 OK
+api-1  | INFO:     172.18.0.1:55272 - "GET /evaluation/results HTTP/1.1" 200 OK
+api-1  | INFO:     172.18.0.1:55288 - "POST /evaluation/run HTTP/1.1" 200 OK
+api-1  | INFO:     172.18.0.1:35172 - "GET /evaluation/results HTTP/1.1" 200 OK

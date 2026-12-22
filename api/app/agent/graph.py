@@ -16,7 +16,7 @@ class ClaimSenseAgent:
         self.llm=None
         if settings.openai_api_key:
             from langchain_openai import ChatOpenAI
-            kw={"model":settings.llm_model,"api_key":settings.openai_api_key,"temperature":0}
+            kw={"model":settings.llm_model,"api_key":settings.openai_api_key,"temperature":0,"max_tokens":settings.llm_max_completion_tokens}
             if settings.llm_base_url:kw["base_url"]=settings.llm_base_url
             self.llm=ChatOpenAI(**kw)
         self.conn=sqlite3.connect(settings.checkpoint_db,check_same_thread=False)
@@ -56,16 +56,29 @@ class ClaimSenseAgent:
     def retrieve_siu(self,s):
         clause=next(c for c in self.retriever.clauses if c.clause_id=="GEN-3.1")
         return {"retrieved_clauses":[{"clause_id":clause.clause_id,"title":clause.title,"text":clause.text,"score":1.0}]}
-    def assess(self,s):return assess_coverage(s,self.llm)
+    def assess(self,s):
+        return assess_coverage(s,self.llm,
+            max_cost_usd=settings.max_cost_usd_per_claim,
+            input_rate=settings.llm_input_cost_per_1m,
+            output_rate=settings.llm_output_cost_per_1m,
+            max_completion_tokens=settings.llm_max_completion_tokens)
     def validate(self,s):
         from api.app.guards.validation import validate_result
         candidate={"decision":s.get("decision"),"payout_amount":s.get("payout_amount",0),"cited_clauses":s.get("cited_clauses",[]),"rationale":s.get("rationale","")}
         errors=validate_result(candidate,s.get("retrieved_clauses",[]))
+        if s.get("budget_exceeded"):
+            return {"status":"halted","stop_reason":"cost_budget_exceeded","decision":"NEEDS_INFO",
+                    "payout_amount":0,"primary_clause":"GEN-2.1","cited_clauses":["GEN-2.1"],
+                    "missing_documents":[],"rationale":s.get("budget_reason") or "Per-claim cost budget exceeded; no write was performed."}
         if errors:
             # Safe failure: never execute a write on invalid model/agent output.
             return {"status":"halted","stop_reason":"output_validation:"+",".join(errors),"decision":"NEEDS_INFO","payout_amount":0,"primary_clause":"GEN-2.1","cited_clauses":["GEN-2.1"],"missing_documents":[],"rationale":"Assessment halted because output validation failed."}
         return {"status":"validated"}
     def approval_gate(self,s):
+        # Evaluation runs must traverse the complete graph without pausing for
+        # a human interrupt. execute() independently suppresses all MCP writes.
+        if s.get("evaluation_only"):
+            return {"approval_input":{"action":"approved","reviewer":"evaluation-harness"},"status":"evaluation_approved_no_write"}
         answer=interrupt({"action":"record_decision" if s["decision"]=="NOT_COVERED" else "record_decision_and_payout","decision":s["decision"],"payout_amount":s["payout_amount"],"primary_clause":s["primary_clause"]})
         if answer.get("action")=="reject":return {"approval_input":answer,"status":"rejected"}
         if answer.get("action")=="edit":
@@ -73,17 +86,30 @@ class ClaimSenseAgent:
             return {"approval_input":answer,"payout_amount":int(answer["payout_override"]),"status":"approved_edited"}
         return {"approval_input":answer,"status":"approved"}
     def execute(self,s):
+        if s.get("budget_exceeded"):
+            return {"status":"halted","execution_status":"writes_suppressed_budget_exceeded"}
+        if s.get("evaluation_only"):
+            return {"status":"evaluation_only","execution_status":"writes_suppressed"}
         approval=s.get("approval_input")
-        if s["decision"] in ("COVERED","NOT_COVERED") and (not approval or approval.get("action")=="reject"):
-            return {"status":"rejected","execution_status":"no_write"}
+        if s["decision"] in ("COVERED","NOT_COVERED") and approval and approval.get("action")=="reject":
+            from api.app.services.mcp_client import call_mcp_tool
+            result=call_mcp_tool("record_rejection", {"claim_id":s["claim_id"],"decision":s["decision"],"reviewer":approval.get("reviewer",""),"note":approval.get("note",""),"payout_amount":s.get("payout_amount",0),"primary_clause":s.get("primary_clause",""),"idempotency_key":f"{s['claim_id']}:rejected"}, True)
+            return {"status":"rejected","execution_status":"rejection_recorded","mcp_result":result}
+        if s["decision"] in ("COVERED","NOT_COVERED") and not approval:
+            return {"status":"halted","execution_status":"no_write"}
         from api.app.services.mcp_client import execute_action
         return execute_action(s)
     def finalize(self,s):
-        r={k:s.get(k) for k in ["claim_id","decision","payout_amount","primary_clause","cited_clauses","missing_documents","fraud_indicators","rationale","payout_breakdown","status"]}
+        r={k:s.get(k) for k in ["claim_id","decision","payout_amount","primary_clause","cited_clauses","missing_documents","fraud_indicators","rationale","payout_breakdown","status","stop_reason"]}
+        r["telemetry"]={"prompt_tokens":int(s.get("prompt_tokens",0) or 0),"completion_tokens":int(s.get("completion_tokens",0) or 0),"total_tokens":int(s.get("token_count",0) or 0),
+            "cost_usd":round(float(s.get("cost_usd",0) or 0),10),"estimated_cost_usd":round(float(s.get("estimated_cost_usd",0) or 0),10),
+            "max_cost_usd_per_claim":settings.max_cost_usd_per_claim,"budget_exceeded":bool(s.get("budget_exceeded",False)),
+            "budget_status":"EXCEEDED" if s.get("budget_exceeded") else "WITHIN_BUDGET",
+            "input_cost_per_1m":settings.llm_input_cost_per_1m,"output_cost_per_1m":settings.llm_output_cost_per_1m,"retrieval_model":("Hybrid BM25 + Sentence Transformers (BAAI/bge-small-en-v1.5; RRF)" if self.retriever.embedding_status == "ready" else "BM25 fallback; embedding model unavailable"),"embedding_model":"BAAI/bge-small-en-v1.5","retrieval_method":"Reciprocal Rank Fusion (RRF)"}
         r["thread_id"]=s.get("thread_id");return {"final_result":r}
-    def run(self,claim_id,thread_id=None):
+    def run(self,claim_id,thread_id=None,evaluation_only=False):
         tid=thread_id or str(uuid.uuid4()); config={"configurable":{"thread_id":tid},"recursion_limit":settings.max_steps+5}
-        out=self.graph.invoke({"claim_id":claim_id,"thread_id":tid},config)
+        out=self.graph.invoke({"claim_id":claim_id,"thread_id":tid,"evaluation_only":evaluation_only},config)
         return tid,out
     def resume(self,thread_id,approval):
         config={"configurable":{"thread_id":thread_id},"recursion_limit":settings.max_steps+5}

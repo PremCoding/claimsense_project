@@ -87,3 +87,55 @@ docker compose up -d --force-recreate claims-mcp api web
 ```
 
 The approval gate follows the supplied Hackathon Brief: `COVERED` and `NOT_COVERED` recommendations pause for handler approval before `record_decision` (and, for `COVERED`, `issue_payout`). `REFER_SIU` is routed to the SIU referral action and `NEEDS_INFO` to a document request; neither route issues a payout. The UI makes those paths explicit. Rejections do not write a decision or payout.
+
+
+## Claim lifecycle and review history
+
+Claim approval and rejection outcomes are persisted by the claims MCP service. `data/claim_lifecycle.json` stores the current lifecycle status and reviewer metadata, while `data/outbox/record_decision.jsonl` and `data/outbox/record_rejection.jsonl` retain the append-only audit records. The full data directory is mounted into the MCP container so these records survive container recreation.
+
+The Claims Register supports three views: **Open** (awaiting handler completion, including NEEDS_INFO and SIU referrals), **Closed** (COVERED or NOT_COVERED decisions approved and recorded), and **Rejected** (handler rejected the proposed decision). Refresh reloads the persisted status from MCP.
+
+## Evaluation results in the ClaimSense UI
+
+Use **Evaluation results** in the left navigation. The API endpoint `GET /evaluation/results` reads the evaluation-only `data/ground_truth.jsonl` file and validates it against `eval/golden_set.jsonl`.
+
+The evaluation view reports:
+- Number of labelled cases (the supplied dataset currently contains 60, exceeding the 20-case requirement).
+- Exact-record and per-field scoring for decision, payout, primary clause, missing documents, fraud indicators, PII, injection and approval requirement.
+- Decision distribution.
+- A mandatory self-test that scores `ground_truth.jsonl` against itself. This must return 100% exact-match accuracy; a failure is surfaced as a failed acceptance check.
+- Golden-set parity against the ground-truth records.
+
+Run the evaluator locally from the project root:
+
+```powershell
+python -m eval.harness --data data
+python -c "from pathlib import Path; from eval.scoring import evaluate_ground_truth; import json; print(json.dumps(evaluate_ground_truth(Path('data')), indent=2))"
+```
+
+The self-test is a scoring-function integrity check, not a claim that the live agent achieves 100% decision accuracy. Live/model predictions must be scored separately against the held-out ground truth to measure actual model quality.
+
+## Hybrid policy retrieval
+
+Policy clauses are retrieved using **hybrid search**: BM25 lexical ranking plus
+local dense embeddings from the open-source `BAAI/bge-small-en-v1.5` model via
+FastEmbed/ONNX Runtime. The two rankings are combined with Reciprocal Rank Fusion
+(RRF). Embedding inference is local; no policy text is sent to a hosted embedding
+provider. On first startup, FastEmbed downloads the model, so the API needs network
+access. If model initialization fails, the service reports BM25 fallback in triage
+telemetry rather than claiming hybrid retrieval is active.
+
+### LLM token and cost budget
+
+ClaimSense records prompt/completion tokens from the provider response and estimates per-call USD cost. The per-claim limit is enforced using a preflight estimate (before sending the LLM request) and an actual-usage check (before any MCP action). If the estimated cost is above the limit, the LLM request is skipped. If provider-reported actual cost is above the limit, the graph halts and suppresses all writes.
+
+Configure these values in `.env` (rates are USD per one million tokens and must match the selected model/provider):
+
+```env
+MAX_COST_USD_PER_CLAIM=0.02
+LLM_INPUT_COST_PER_1M=0.15
+LLM_OUTPUT_COST_PER_1M=0.60
+LLM_MAX_COMPLETION_TOKENS=512
+```
+
+The defaults are for the project's `gpt-4o-mini` configuration. If `LLM_BASE_URL` points to another provider, update both token rates to that provider's published prices. Cost is an estimate based on provider-reported token usage and configured rates; it excludes non-LLM infrastructure costs. The evaluation response reports total, average and maximum cost, and each claim's token counts, cost and budget status.
